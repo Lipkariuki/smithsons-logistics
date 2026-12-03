@@ -1,4 +1,5 @@
-from routers.auth import require_role
+from routers.auth import require_role, get_current_user
+from services import admin_security as sec
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -64,7 +65,7 @@ def update_expense(expense_id: int, payload: dict, db: Session = Depends(get_db)
 
 
 @router.delete("/{expense_id}")
-def delete_expense(expense_id: int, db: Session = Depends(get_db)):
+def delete_expense(expense_id: int, reason: str = Query("Removed by administrator", min_length=3, max_length=500), db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     exp = (
         db.query(Expense)
         .filter(Expense.id == expense_id, Expense.is_deleted.is_(False))
@@ -73,6 +74,8 @@ def delete_expense(expense_id: int, db: Session = Depends(get_db)):
     if not exp:
         raise HTTPException(status_code=404, detail="Expense not found")
     exp.is_deleted = True
+    if sec.enabled():
+        sec.audit(db, current_user.id, 'archived', 'expense', expense_id, {'reason': reason, 'amount': exp.amount})
     db.commit()
     return {"status": "deleted"}
 
@@ -241,3 +244,18 @@ def get_expenses(
         per_page=per_page,
         total_amount=float(sum_amount),
     )
+
+
+@router.post('/{expense_id}/restore', response_model=ExpenseOut)
+def restore_expense(expense_id: int, reason: str = Query(..., min_length=3, max_length=500),
+                    db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not sec.enabled():
+        raise HTTPException(409, 'Audited archive controls are not enabled.')
+    exp = db.query(Expense).filter(Expense.id == expense_id).with_for_update().first()
+    if not exp:
+        raise HTTPException(404, 'Retained expense not found')
+    exp.is_deleted = False
+    sec.audit(db, current_user.id, 'restored', 'expense', expense_id, {'reason': reason, 'amount': exp.amount})
+    db.commit()
+    db.refresh(exp)
+    return exp

@@ -204,7 +204,7 @@ def list_fleet_drivers(db: Session = Depends(get_db)):
             FleetDriverCompliance,
             FleetDriverCompliance.driver_id == User.id,
         )
-        .filter(User.role == "driver")
+        .filter(User.role == "driver", User.is_active.is_(True))
         .order_by(User.name)
         .all()
     )

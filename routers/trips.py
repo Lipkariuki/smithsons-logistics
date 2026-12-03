@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Path
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session, joinedload
 from database import get_db
 from models import Trip, Vehicle, Order, User, Expense, FuelExpense
@@ -160,6 +160,10 @@ def upsert_trip_fuel(
 ):
     _get_trip_or_404(db, trip_id)
     fuel = db.query(FuelExpense).filter(FuelExpense.trip_id == trip_id).first()
+    if not fuel:
+        archived = db.query(FuelExpense).execution_options(include_archived=True).filter(FuelExpense.trip_id == trip_id).first()
+        if archived:
+            raise HTTPException(409, 'A retained fuel entry exists. Restore it before making corrections.')
     if fuel:
         fuel.fuel_type = payload.fuel_type
         fuel.price_per_litre = payload.price_per_litre
@@ -218,6 +222,7 @@ def update_trip_fuel(
 )
 def delete_trip_fuel(
     trip_id: int,
+    reason: str = Query(..., min_length=3, max_length=500),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin")),
 ):
@@ -225,7 +230,13 @@ def delete_trip_fuel(
     fuel = db.query(FuelExpense).filter(FuelExpense.trip_id == trip_id).first()
     if not fuel:
         raise HTTPException(status_code=404, detail="Fuel expense not found for this trip.")
-    db.delete(fuel)
+    from services import admin_security as sec
+    if not sec.enabled():
+        raise HTTPException(409, 'Fuel removal requires the audited archive controls to be enabled.')
+    sec.lock(db, 'fuel:' + str(trip_id))
+    fuel.is_deleted = True
+    sec.audit(db, current_user.id, 'archived', 'fuel_expense', fuel.id,
+        {'reason': reason, 'amount': fuel.amount})
     db.commit()
 
 @router.get("/{trip_id}/with-expenses", response_model=TripWithExpensesOut)
@@ -298,3 +309,22 @@ def get_trip_profit(trip_id: int, db: Session = Depends(get_db)):
         "fuel_expense": fuel_amount,
         "net_profit": net_profit
     }
+
+
+@router.post('/{trip_id}/fuel/restore', response_model=FuelExpenseOut)
+def restore_trip_fuel(trip_id: int, reason: str = Query(..., min_length=3, max_length=500),
+                      db: Session = Depends(get_db), current_user: User = Depends(require_role('admin'))):
+    from services import admin_security as sec
+    if not sec.enabled():
+        raise HTTPException(409, 'Audited archive controls are not enabled.')
+    sec.lock(db, 'fuel:' + str(trip_id))
+    _get_trip_or_404(db, trip_id)
+    fuel = db.query(FuelExpense).execution_options(include_archived=True).filter(FuelExpense.trip_id == trip_id).first()
+    if not fuel:
+        raise HTTPException(404, 'Retained fuel expense not found.')
+    if not fuel.is_deleted:
+        raise HTTPException(409, 'This fuel entry is already active.')
+    fuel.is_deleted = False
+    sec.audit(db, current_user.id, 'restored', 'fuel_expense', fuel.id, {'reason': reason, 'amount': fuel.amount})
+    db.commit()
+    return fuel

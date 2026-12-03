@@ -168,6 +168,11 @@ def import_dhl_report(db: Session, content: bytes, replace: bool = True) -> DHLI
     rows, period_start, period_end = parse_dhl_excel(content)
 
     if replace:
+        from services.admin_security import enabled
+        if enabled() and (db.query(DHLOrder.id).filter(DHLOrder.date >= period_start, DHLOrder.date <= period_end).first()
+                          or db.query(DHLPayslip.id).filter(DHLPayslip.period_start == period_start, DHLPayslip.period_end == period_end).first()):
+            from fastapi import HTTPException
+            raise HTTPException(409, 'Existing DHL financial records are protected. Attach verification evidence or retain a new saved workbook version; permanent replacement is not permitted.')
         db.query(DHLPayslip).filter(
             DHLPayslip.period_start == period_start,
             DHLPayslip.period_end == period_end,

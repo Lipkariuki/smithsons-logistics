@@ -187,6 +187,7 @@ class FuelExpense(Base):
 
     id = Column(Integer, primary_key=True)
     trip_id = Column(Integer, ForeignKey("trips.id"), unique=True, index=True)
+    is_deleted = Column(Boolean, default=False, server_default="false", nullable=False)
     fuel_type = Column(Enum("diesel", "petrol", name="fuel_type"), nullable=False, default="diesel")
     price_per_litre = Column(Float, nullable=False)
     amount = Column(Float, nullable=False)

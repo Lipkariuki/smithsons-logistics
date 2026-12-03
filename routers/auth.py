@@ -1,16 +1,15 @@
 import logging
+import secrets
 from settings import jwt_secret
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from datetime import datetime, timedelta
 
 from models import User
-from schemas import Token
 from database import get_db
 
 logger = logging.getLogger(__name__)
@@ -28,6 +27,7 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
 # ✅ Password hashing config
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+DUMMY_PASSWORD_HASH = pwd_context.hash(secrets.token_urlsafe(32))
 
 
 def _normalize_password_length(password: str) -> str:
@@ -52,7 +52,7 @@ def get_password_hash(password):
 def create_access_token(data: dict, expires_delta: timedelta = None):
     to_encode = data.copy()
     expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "iat": datetime.utcnow()})
     encoded = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     logger.debug("Access token created")
     return encoded
@@ -96,6 +96,19 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         logger.info("Authentication rejected: unavailable account")
         raise credentials_exception
 
+    from services import admin_security as sec
+    if payload.get('sid'):
+        session = db.get(sec.TrustedSession, payload['sid'])
+        verified, _ = sec.validate_session(db, session)
+        if verified.id != user.id:
+            raise credentials_exception
+    elif sec.requires_otp(db, user):
+        raise credentials_exception
+    if sec.enabled() and not payload.get('sid'):
+        last = db.query(sec.Audit).filter(sec.Audit.record_type == 'user', sec.Audit.record_id == str(user.id),
+            sec.Audit.action == 'authentication_revoked').order_by(sec.Audit.created_at.desc()).first()
+        if last and payload.get('auth_time', payload.get('iat', 0)) <= sec.epoch(last.created_at):
+            raise credentials_exception
     logger.debug("Authentication succeeded")
     return user
 
@@ -124,26 +137,47 @@ def require_role(required):
     return role_checker
 
 
-@router.post("/login", response_model=Token)
-def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    raw = form_data.username
-    normalized = normalize_ke_phone(raw)
-    user = (
-        db.query(User)
-        .filter(
-            or_(
-                User.phone == raw,
-                User.phone == normalized
-            )
-        )
-        .first()
-    )
-    if not user or not getattr(user, "is_active", True) or not verify_password(form_data.password, user.password_hash):
+@router.post("/auth/login")
+@router.post("/login")
+def login(request: Request, response: Response, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    from services import admin_security as sec
+    raw = form_data.username.strip()
+    normalized = sec.phone(raw)
+    if sec.enabled() or sec.otp_enabled():
+        # Hash phone identifiers; no raw credentials in rate-limit storage.
+        import hashlib
+        sec.limit(db, 'login-ip:' + (request.client.host if request.client else 'unknown'), 100, 900)
+        sec.limit(db, 'login-phone:' + hashlib.sha256(normalized.encode()).hexdigest(), 20, 900)
+        db.commit()
+    variants = {raw, normalized}
+    if normalized.startswith('+254'):
+        variants.update({normalized[1:], '0' + normalized[4:]})
+    matches = db.query(User).filter(User.phone.in_(variants)).all()
+    # Refuse ambiguous historical phone aliases rather than selecting an account.
+    user = matches[0] if len(matches) == 1 else None
+    valid_password = verify_password(form_data.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+    if not user or not getattr(user, "is_active", True) or not valid_password:
         raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    response.headers['Cache-Control'] = 'no-store'
+    if sec.requires_otp(db, user):
+        if not sec.otp_enabled():
+            raise HTTPException(503, 'Login verification is temporarily unavailable. Contact an administrator.')
+        from routers.admin_sessions import issue_challenge, _token
+        if not request.query_params.get('reauthenticate') and request.cookies.get(sec.session_cookie()):
+            sec.check_origin(request)
+            try:
+                trusted_user, trusted = sec.session_user(db, request.cookies.get(sec.session_cookie()))
+                if trusted_user.id == user.id:
+                    return _token(user, trusted)
+            except HTTPException as exc:
+                if exc.status_code != 401:
+                    raise
+        return issue_challenge(db, user, request, response)
 
     access_token = create_access_token(data={
         "sub": str(user.id),
-        "role": user.role
+        "role": user.role, "auth_time": sec.epoch(sec.now())
     })
 
     return {"access_token": access_token, "token_type": "bearer"}

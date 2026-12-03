@@ -31,7 +31,11 @@ import asyncio
 import os
 import re
 
+import services.business_protection  # install archive read filtering
+
 app = FastAPI()
+from services.security_requests import SecurityWrites
+app.add_middleware(SecurityWrites)
 from services.dhl_performance import install as install_dhl_performance
 install_dhl_performance(app,engine)
 
@@ -63,6 +67,9 @@ app.add_middleware(
 )
 
 # ✅ Include all routers BEFORE static files
+from routers import admin_sessions, security_audit
+app.include_router(security_audit.router)
+app.include_router(admin_sessions.router)
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(vehicles.router)
@@ -101,6 +108,8 @@ fleet_scheduler_task = None
 @app.on_event("startup")
 async def startup():
     global fleet_scheduler_task
+    from services.admin_security import validate_configuration
+    validate_configuration(engine)
     Base.metadata.create_all(bind=engine)
     # One-time normalization: convert blank optional fields to NULL
     try:

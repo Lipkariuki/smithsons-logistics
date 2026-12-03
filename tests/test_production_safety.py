@@ -12,7 +12,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, status, Request, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import jwt, JWTError
 from passlib.context import CryptContext
@@ -26,11 +26,12 @@ TEST_KEY = 'isolated-security-test-key-never-production'
 
 
 def auth_code():
-    namespace = dict(logger=logging.getLogger('tests.safe_auth'), Depends=Depends,
+    namespace = dict(Request=Request, Response=Response, logger=logging.getLogger('tests.safe_auth'), Depends=Depends,
         HTTPException=HTTPException,status=status,Session=object,User=type('User',(),{'id':column('id'),'phone':column('phone')}),
         get_db=lambda:None,oauth2_scheme=OAuth2PasswordBearer(tokenUrl='login'),OAuth2PasswordRequestForm=OAuth2PasswordRequestForm,jwt=jwt,JWTError=JWTError,
         SECRET_KEY=TEST_KEY,ALGORITHM='HS256',ACCESS_TOKEN_EXPIRE_MINUTES=30,
         datetime=datetime,timedelta=timedelta,or_=or_,pwd_context=CryptContext(schemes=['bcrypt']))
+    namespace['DUMMY_PASSWORD_HASH'] = namespace['pwd_context'].hash('synthetic-dummy-test-only')
     tree=ast.parse((ROOT/'routers/auth.py').read_text())
     functions=[n for n in tree.body if isinstance(n,ast.FunctionDef)]
     for function in functions: function.decorator_list=[]
@@ -100,6 +101,7 @@ class AuthenticationLoggingTests(unittest.TestCase):
         self.auth=auth_code()
         self.user=SimpleNamespace(id=7,role='admin',is_active=True,password_hash=self.auth['get_password_hash']('synthetic-test-password'))
         self.db=Mock();self.db.query.return_value.filter.return_value.first.return_value=self.user
+        self.db.query.return_value.filter.return_value.all.return_value=[self.user]
 
     def test_existing_key_validates_existing_tokens_and_new_tokens_keep_contract(self):
         old=jwt.encode({'sub':'7','role':'admin','exp':datetime.utcnow()+timedelta(minutes=5)},TEST_KEY,algorithm='HS256')
@@ -122,7 +124,7 @@ class AuthenticationLoggingTests(unittest.TestCase):
             token=self.auth['create_access_token']({'sub':'7','role':'admin'})
             self.auth['get_current_user'](token,self.db)
             form=SimpleNamespace(username='0700000007',password='synthetic-test-password')
-            login=self.auth['login'](form,self.db)
+            login=self.auth['login'](Request({'type':'http','headers':[]}),Response(),form,self.db)
             with self.assertRaises(HTTPException):self.auth['get_current_user']('invalid-token-marker',self.db)
         logs=output.getvalue()+'\n'.join(captured.output)
         for secret in [TEST_KEY,token,login['access_token'],form.password,'invalid-token-marker']:
@@ -140,7 +142,7 @@ class AuthenticationLoggingTests(unittest.TestCase):
     def test_invalid_password_login_does_not_log_credentials(self):
         output=io.StringIO()
         with contextlib.redirect_stdout(output),contextlib.redirect_stderr(output),self.assertRaises(HTTPException) as error:
-            self.auth['login'](SimpleNamespace(username='0700000007',password='invalid-synthetic-password'),self.db)
+            self.auth['login'](Request({'type':'http','headers':[]}),Response(),SimpleNamespace(username='0700000007',password='invalid-synthetic-password'),self.db)
         self.assertEqual(error.exception.status_code,401);self.assertEqual(output.getvalue(),'')
 
 

@@ -50,6 +50,22 @@ def send_sms(recipients: list[str], message: str):
         if not normalized_recipients:
             raise ValueError("At least one SMS recipient is required")
 
+        # Request-triggered notifications share distributed spending limits.
+        # Scheduled reminders retain their existing scheduler/deduplication rules.
+        from services import admin_security as security
+        actor = security.actor_context.get()
+        if actor is not None and security.enabled():
+            from database import SessionLocal
+            import hashlib
+            with SessionLocal() as db:
+                security.limit(db, 'sms-actor-minute:' + str(actor), 50, 60)
+                security.limit(db, 'sms-actor-day:' + str(actor), 1000, 86400)
+                security.limit(db, 'sms-global-day', 2000, 86400)
+                for number in normalized_recipients:
+                    ident = hashlib.sha256(number.encode()).hexdigest()
+                    security.limit(db, 'sms-phone-minute:' + ident, 10, 60)
+                    security.limit(db, 'sms-phone-day:' + ident, 300, 86400)
+                db.commit()
         sms = get_sms_client()
         try:
             response = sms.send(
@@ -86,6 +102,10 @@ def send_sms(recipients: list[str], message: str):
         logger.info("SMS accepted by provider; recipient_count=%s status_codes=%s; handset delivery not confirmed", len(normalized_recipients), codes)
         return response
     except Exception as exc:
+        from fastapi import HTTPException
+        if isinstance(exc, HTTPException) and exc.status_code == 429:
+            logger.warning('SMS request limited; reason=rate_limited')
+            return {'error': 'SMS sending limit reached. Please retry later.', 'code': 'rate_limited'}
         response = getattr(exc, "response", None)
         http_status = getattr(response, "status_code", None)
         http_status = http_status if isinstance(http_status, int) and 100 <= http_status <= 599 else None
