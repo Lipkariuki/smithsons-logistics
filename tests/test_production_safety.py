@@ -101,7 +101,7 @@ class AuthenticationLoggingTests(unittest.TestCase):
         self.auth=auth_code()
         self.user=SimpleNamespace(id=7,role='admin',is_active=True,password_hash=self.auth['get_password_hash']('synthetic-test-password'))
         self.db=Mock();self.db.query.return_value.filter.return_value.first.return_value=self.user
-        self.db.query.return_value.filter.return_value.all.return_value=[self.user]
+        self.db.query.return_value.filter.return_value.with_for_update.return_value.all.return_value=[self.user]
 
     def test_existing_key_validates_existing_tokens_and_new_tokens_keep_contract(self):
         old=jwt.encode({'sub':'7','role':'admin','exp':datetime.utcnow()+timedelta(minutes=5)},TEST_KEY,algorithm='HS256')
@@ -197,7 +197,21 @@ class SMSConfigurationTests(unittest.TestCase):
                 self.assertTrue(not node.args or not isinstance(node.args[0],ast.Constant),'Bootstrap embeds a password')
             if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='print':
                 self.assertNotIn('password',ast.unparse(node).casefold())
-        self.assertIn('BOOTSTRAP_ADMIN_PASSWORD',source);self.assertIn('BOOTSTRAP_DRIVER_PASSWORD',source)
+        self.assertIn('BOOTSTRAP_ADMIN_PASSWORD',source);self.assertNotIn('BOOTSTRAP_DRIVER_PASSWORD',source)
 
 
 if __name__=='__main__':unittest.main()
+
+
+class ImportCredentialRegressionTests(unittest.TestCase):
+    def test_import_entrypoint_requires_no_shared_password_arguments(self):
+        import inspect
+        from unittest.mock import MagicMock, patch
+        with patch.dict(os.environ, {'DATABASE_URL':'postgresql+psycopg://synthetic:synthetic@127.0.0.1:1/synthetic_test'}):
+            import import_data
+        self.assertEqual(list(inspect.signature(import_data.run_import).parameters), ['owners_vehicles_csv', 'drivers_csv'])
+        session = MagicMock()
+        with patch.object(import_data, 'SessionLocal', return_value=session):
+            self.assertTrue(import_data.run_import(None, None))
+        session.commit.assert_called_once()
+        session.close.assert_called_once()

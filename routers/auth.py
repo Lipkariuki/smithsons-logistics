@@ -97,6 +97,13 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise credentials_exception
 
     from services import admin_security as sec
+    cutoff = getattr(user, 'auth_revoked_before', None)
+    if cutoff:
+        try:
+            if float(payload.get('auth_time', payload.get('iat', 0))) <= sec.epoch(cutoff):
+                raise credentials_exception
+        except (ValueError, TypeError):
+            raise credentials_exception
     if payload.get('sid'):
         session = db.get(sec.TrustedSession, payload['sid'])
         verified, _ = sec.validate_session(db, session)
@@ -152,7 +159,7 @@ def login(request: Request, response: Response, form_data: OAuth2PasswordRequest
     variants = {raw, normalized}
     if normalized.startswith('+254'):
         variants.update({normalized[1:], '0' + normalized[4:]})
-    matches = db.query(User).filter(User.phone.in_(variants)).all()
+    matches = db.query(User).filter(User.phone.in_(variants)).with_for_update(read=True).all()
     # Refuse ambiguous historical phone aliases rather than selecting an account.
     user = matches[0] if len(matches) == 1 else None
     valid_password = verify_password(form_data.password, user.password_hash if user else DUMMY_PASSWORD_HASH)

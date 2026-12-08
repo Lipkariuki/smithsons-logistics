@@ -3,14 +3,14 @@ Bulk import owners, vehicles, and drivers from CSV files.
 
 Usage:
   python import_data.py --owners_vehicles data/owners_vehicles.csv --drivers data/drivers.csv \
-      [--default_owner_password pw] [--default_driver_password pw]
+      (each new account requires its own password column)
 
 CSV formats:
   owners_vehicles.csv columns (one vehicle per row):
-    owner_name, owner_phone, owner_email(optional), vehicle_plate, tonnage(optional), size(optional)
+    owner_name, owner_phone, owner_email(optional), vehicle_plate, tonnage(optional), size(optional), password(required for new accounts)
 
   drivers.csv columns:
-    name, phone, email(optional), password(optional)
+    name, phone, email(optional), password(required for new accounts)
 
 Notes:
   - Phones are normalized to +2547XXXXXXXX where possible.
@@ -28,6 +28,7 @@ from passlib.context import CryptContext
 
 from database import SessionLocal
 from models import User, Vehicle
+from services.password_reset import validate_password
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
@@ -80,7 +81,7 @@ def tonnage_to_size(value: Optional[str]) -> Optional[str]:
     return raw
 
 
-def upsert_owner_and_vehicle(db: Session, owner_name: str, owner_phone: str, owner_email: Optional[str], plate: str, tonnage: Optional[str], size_label: Optional[str], default_owner_password: str):
+def upsert_owner_and_vehicle(db: Session, owner_name: str, owner_phone: str, owner_email: Optional[str], plate: str, tonnage: Optional[str], size_label: Optional[str], password: Optional[str]):
     phone = normalize_ke_phone(owner_phone)
     if not phone:
         print(f"[SKIP] Missing owner phone for plate {plate}")
@@ -89,11 +90,12 @@ def upsert_owner_and_vehicle(db: Session, owner_name: str, owner_phone: str, own
     # Only create owner if missing; do not update existing for now
     owner = db.query(User).filter(User.phone == phone).first()
     if not owner:
+        validate_password(password or "")
         owner = User(
             name=owner_name.strip() if owner_name else "Owner",
             email=(owner_email or None),
             phone=phone,
-            password_hash=pwd_context.hash(default_owner_password),
+            password_hash=pwd_context.hash(password),
             role="owner",
         )
         db.add(owner)
@@ -113,7 +115,7 @@ def upsert_owner_and_vehicle(db: Session, owner_name: str, owner_phone: str, own
         db.add(vehicle)
 
 
-def upsert_driver(db: Session, name: str, phone: str, email: Optional[str], password: Optional[str], default_driver_password: str):
+def upsert_driver(db: Session, name: str, phone: str, email: Optional[str], password: Optional[str]):
     phone_n = normalize_ke_phone(phone)
     if not phone_n:
         print(f"[SKIP] Missing driver phone for {name}")
@@ -127,12 +129,13 @@ def upsert_driver(db: Session, name: str, phone: str, email: Optional[str], pass
         else:
             print(f"[SKIP] Phone already in use by {user.role}: {phone_n} ({user.name})")
         return
-    pw = password or default_driver_password
+    validate_password(password or "")
+    pw = password
     new_driver = User(name=name, email=email, phone=phone_n, password_hash=pwd_context.hash(pw), role="driver")
     db.add(new_driver)
 
 
-def run_import(owners_vehicles_csv: Optional[str], drivers_csv: Optional[str], default_owner_password: str, default_driver_password: str):
+def run_import(owners_vehicles_csv: Optional[str], drivers_csv: Optional[str]):
     db: Session = SessionLocal()
     try:
         if owners_vehicles_csv:
@@ -147,7 +150,7 @@ def run_import(owners_vehicles_csv: Optional[str], drivers_csv: Optional[str], d
                         plate=row.get("vehicle_plate", "").strip(),
                         tonnage=row.get("tonnage") or None,
                         size_label=row.get("size") or None,
-                        default_owner_password=default_owner_password,
+                        password=row.get("password") or None,
                     )
 
         if drivers_csv:
@@ -160,15 +163,15 @@ def run_import(owners_vehicles_csv: Optional[str], drivers_csv: Optional[str], d
                         phone=row.get("phone", "").strip(),
                         email=row.get("email") or None,
                         password=row.get("password") or None,
-                        default_driver_password=default_driver_password,
                     )
 
         db.commit()
-        print("✅ Import completed.")
-    except Exception as e:
+        print("Import completed.")
+        return True
+    except Exception:
         db.rollback()
-        print("❌ Import failed:", str(e))
-        raise
+        print("Import failed; review source data and configuration. No account credentials were logged.")
+        return False
     finally:
         db.close()
 
@@ -177,34 +180,15 @@ def main():
     parser = argparse.ArgumentParser(description="Bulk import owners, vehicles, and drivers from CSV")
     parser.add_argument("--owners_vehicles", help="CSV path for owners + vehicles", default=None)
     parser.add_argument("--drivers", help="CSV path for drivers", default=None)
-    parser.add_argument("--default_owner_password", help="Default password for owners", default="ownerpass123")
-    parser.add_argument("--default_driver_password", help="Default password for drivers", default="driverpass123")
-    parser.add_argument("--seed_dummy_drivers", type=int, default=0, help="Seed N dummy drivers if drivers CSV not supplied")
     args = parser.parse_args()
 
     if not args.owners_vehicles and not args.drivers:
         print("Provide at least one CSV via --owners_vehicles or --drivers")
         return
 
-    run_import(args.owners_vehicles, args.drivers, args.default_owner_password, args.default_driver_password)
+    if not run_import(args.owners_vehicles, args.drivers):
+        raise SystemExit(1)
 
-    # Optional: seed dummy drivers
-    if args.seed_dummy_drivers and not args.drivers:
-        db: Session = SessionLocal()
-        try:
-            base = 710000001
-            for i in range(args.seed_dummy_drivers):
-                phone = f"+254{base + i:09d}"[-13:]  # ensure +2547XXXXXXXX format
-                existing = db.query(User).filter(User.phone == phone).first()
-                if existing:
-                    continue
-                name = f"Driver {i+1:03d}"
-                user = User(name=name, phone=phone, role="driver", password_hash=pwd_context.hash("driverpass123"))
-                db.add(user)
-            db.commit()
-            print(f"✅ Seeded {args.seed_dummy_drivers} dummy drivers (where not existing)")
-        finally:
-            db.close()
 
 
 if __name__ == "__main__":

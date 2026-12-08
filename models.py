@@ -28,6 +28,7 @@ class User(Base):
     role = Column(Enum("admin", "owner", "driver", name="user_roles"), default="owner")
     is_active = Column(Boolean, default=True, server_default="true", nullable=False)
     deleted_at = Column(DateTime, nullable=True)
+    auth_revoked_before = Column(DateTime, nullable=True)
 
     vehicles = relationship("Vehicle", back_populates="owner")
     trips = relationship("Trip", back_populates="driver")

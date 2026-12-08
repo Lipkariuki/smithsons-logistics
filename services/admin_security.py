@@ -1,7 +1,7 @@
 """Database-backed pilot security. No SMS is sent except through utils.sms.
 
 Separate metadata prevents the legacy create_all startup from silently applying
-security migrations. Apply reviewed migration 009 before enabling either flag.
+security migrations. Apply reviewed migrations 009 and 010 before this release.
 """
 import hashlib
 import hmac
@@ -177,11 +177,17 @@ def validate_session(db, session):
     if not session or session.revoked_at or session.expires_at <= now():
         raise HTTPException(401, 'Please sign in again.')
     user = db.get(User, session.user_id)
-    if not user or not user.is_active or not hmac.compare_digest(session.account_digest, account_digest(user)):
+    if not user or not user.is_active or not hmac.compare_digest(session.account_digest, account_digest(user)) or (user.auth_revoked_before and session.created_at <= user.auth_revoked_before):
         raise HTTPException(401, 'Please sign in again.')
     return user, session
 
 def revoke(db, user_id):
+    from models import User
+    from services.password_reset import ResetChallenge
+    user = db.get(User, user_id)
+    if user:
+        user.auth_revoked_before = now()
+    db.query(ResetChallenge).filter(ResetChallenge.user_id == user_id, ResetChallenge.consumed_at.is_(None)).update({'consumed_at': now()})
     db.query(TrustedSession).filter(TrustedSession.user_id == user_id, TrustedSession.revoked_at.is_(None)).update({'revoked_at': now()})
     db.query(Challenge).filter(Challenge.user_id == user_id, Challenge.consumed_at.is_(None)).update({'consumed_at': now()})
     audit(db, user_id, 'authentication_revoked', 'user', user_id)
@@ -201,6 +207,16 @@ def require_recent(request, db, user):
 
 
 def validate_configuration(engine):
+    from services.password_reset import enabled as recovery_enabled, RecoveryPhone, ResetChallenge
+    from sqlalchemy import inspect
+    inspector = inspect(engine)
+    recovery_tables = [RecoveryPhone.__tablename__, ResetChallenge.__tablename__]
+    if any(not inspector.has_table(t) for t in recovery_tables) or 'auth_revoked_before' not in {c['name'] for c in inspector.get_columns('users')}:
+        raise RuntimeError('Password recovery migration 010 must be applied before this release, even while recovery is disabled.')
+    if recovery_enabled():
+        if not enabled():
+            raise RuntimeError('Password recovery requires security controls.')
+        digest('password-reset-configuration-check')
     if not enabled():
         return
     from sqlalchemy import inspect

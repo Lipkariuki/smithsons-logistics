@@ -150,6 +150,9 @@ def update_user(
             raise HTTPException(409, 'The last active administrator cannot be deactivated or demoted.')
     if sec.enabled() and security_change:
         sec.require_recent(request, db, current_user)
+    if payload.phone is not None and sec.phone(payload.phone) != sec.phone(db_user.phone):
+        sec.require_recent(request, db, current_user)
+        raise HTTPException(409, 'Phone changes require independent identity and ownership verification. Contact the authorized recovery administrator; editing a phone cannot enable password recovery.')
     if payload.name is not None:
         name = _normalize_optional_string(payload.name)
         if not name:
@@ -162,7 +165,8 @@ def update_user(
             raise HTTPException(status_code=400, detail="Phone number is required")
         _valid_phone(phone)
         _ensure_unique_user_fields(db, phone=phone, email=None, user_id=user_id)
-        db_user.phone = phone
+        if sec.phone(db_user.phone) != phone:
+            db_user.phone = phone
 
     if payload.email is not None:
         email = _normalize_optional_string(payload.email)
@@ -182,9 +186,9 @@ def update_user(
         db_user.is_active = payload.is_active
         db_user.deleted_at = None if payload.is_active else (db_user.deleted_at or datetime.utcnow())
 
+    if security_change:
+        sec.revoke(db, db_user.id)
     if sec.enabled():
-        if security_change:
-            sec.revoke(db, db_user.id)
         sec.audit(db, current_user.id, 'updated', 'user', db_user.id,
             {'before': before, 'after': {'role': db_user.role, 'is_active': db_user.is_active},
              'password_changed': payload.password is not None, 'phone_changed': payload.phone is not None})

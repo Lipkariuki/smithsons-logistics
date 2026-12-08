@@ -45,6 +45,7 @@ class AdminSecurityTests(unittest.TestCase):
         with self.engine.begin() as c:
             c.exec_driver_sql(sql)
             c.exec_driver_sql(sql)  # migration rerun must be harmless
+            c.exec_driver_sql(Path('migrations/010_password_reset.sql').read_text())
         self.Session = sessionmaker(self.engine, expire_on_commit=False)
         with self.Session() as db:
             for ident, role, number in [(1,'admin','0722760992'),(2,'admin','0700000002'),(3,'owner','0700000003'),(4,'driver','0700000004')]:
@@ -224,10 +225,12 @@ class AdminSecurityTests(unittest.TestCase):
             self.assertEqual(self.client.post('/auth/session').status_code,200)
     def test_account_change_revokes_existing_session_and_keeps_enrollment(self):
         ident,code=self.challenge();r=self.verify(ident,code);token=r.json()['access_token']
-        r=self.client.put('/users/1',json={'phone':'0700000008'},headers=self.headers);self.assertEqual(r.status_code,200,r.text)
+        r=self.client.put('/users/1',json={'phone':'0700000008'},headers=self.headers)
+        self.assertEqual(r.status_code,409,r.text)  # independent verification required
+        with self.Session() as db:
+            db.get(User,1).phone='+254700000008';db.commit()  # synthetic operator change
         self.assertEqual(self.client.post('/auth/session').status_code,401)
         self.assertEqual(self.client.get('/users/me',headers={'Authorization':'Bearer '+token}).status_code,401)
-        # New phone must still verify OTP; it cannot escape the pilot by changing its number.
         with self.Session() as db:self.assertTrue(sec.requires_otp(db,db.get(User,1)))
     def test_concurrent_duplicate_is_reserved_once(self):
         import time
