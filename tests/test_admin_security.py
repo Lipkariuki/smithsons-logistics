@@ -46,6 +46,7 @@ class AdminSecurityTests(unittest.TestCase):
             c.exec_driver_sql(sql)
             c.exec_driver_sql(sql)  # migration rerun must be harmless
             c.exec_driver_sql(Path('migrations/010_password_reset.sql').read_text())
+            c.exec_driver_sql(Path('migrations/011_recovery_bootstrap.sql').read_text())
         self.Session = sessionmaker(self.engine, expire_on_commit=False)
         with self.Session() as db:
             for ident, role, number in [(1,'admin','0722760992'),(2,'admin','0700000002'),(3,'owner','0700000003'),(4,'driver','0700000004')]:

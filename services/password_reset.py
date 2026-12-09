@@ -92,8 +92,10 @@ def eligible(db, user):
     if not user or not user.is_active:
         return False
     record = db.get(RecoveryPhone,user.id)
-    return bool(record and not record.revoked_at and record.eligible_after <= sec.now()
-        and hmac.compare_digest(record.phone_digest, sec.digest('recovery-phone:' + sec.phone(user.phone))))
+    if record and not record.revoked_at and record.eligible_after <= sec.now() and hmac.compare_digest(record.phone_digest, sec.digest('recovery-phone:' + sec.phone(user.phone))):
+        return True
+    from services.recovery_bootstrap import proof_eligible
+    return proof_eligible(db, user)
 
 
 def request_code(db, request, number):

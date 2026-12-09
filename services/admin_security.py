@@ -213,7 +213,10 @@ def validate_configuration(engine):
     recovery_tables = [RecoveryPhone.__tablename__, ResetChallenge.__tablename__]
     if any(not inspector.has_table(t) for t in recovery_tables) or 'auth_revoked_before' not in {c['name'] for c in inspector.get_columns('users')}:
         raise RuntimeError('Password recovery migration 010 must be applied before this release, even while recovery is disabled.')
-    if recovery_enabled():
+    from services.recovery_bootstrap import enabled as bootstrap_enabled, BootstrapEnrollment
+    if recovery_enabled() or bootstrap_enabled():
+        if not inspector.has_table(BootstrapEnrollment.__tablename__):
+            raise RuntimeError('Recovery enrollment migration 011 is required before enabling recovery.')
         if not enabled():
             raise RuntimeError('Password recovery requires security controls.')
         digest('password-reset-configuration-check')

@@ -67,10 +67,11 @@ app.add_middleware(
 )
 
 # ✅ Include all routers BEFORE static files
-from routers import admin_sessions, security_audit, password_reset
+from routers import admin_sessions, security_audit, password_reset, recovery_bootstrap
 app.include_router(security_audit.router)
 app.include_router(admin_sessions.router)
 app.include_router(password_reset.router)
+app.include_router(recovery_bootstrap.router)
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(vehicles.router)
