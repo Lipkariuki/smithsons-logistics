@@ -12,6 +12,10 @@ from fastapi import HTTPException
 from sqlalchemy import Column, Integer, String, DateTime, Text
 from services import admin_security as sec
 
+OWNER_USER_ID = 1
+OWNER_PHONE = "+254722760992"
+PRODUCTION_SERVICE_ID = "srv-d1h510umcj7s73df8lo0"
+
 
 class BootstrapEnrollment(sec.SecurityBase):
     __tablename__ = 'auth_recovery_bootstrap'
@@ -59,43 +63,105 @@ def unique_phone(db, user):
     return db.query(User.id).filter(User.phone.in_(aliases)).count() == 1
 
 
-def approve(db, user, reference):
-    """Privileged CLI only, after separately authorized deployment-owner review."""
+def owner_matches(user):
+    return bool(user and user.id == OWNER_USER_ID and user.is_active
+                and user.role == 'admin' and sec.phone(user.phone) == OWNER_PHONE)
+
+
+def deployment_access(db, owner_access_confirmed=False):
+    """The CLI is restricted to the active Render backend's operator environment.
+
+    Render Shell access is granted by the hosting account, not a Smithsons JWT.
+    Runtime markers are safeguards against a wrong target, not a new identity
+    provider or proof against an attacker who already controls the host/database.
+    """
+    url = db.bind.url
+    if (os.getenv('APP_ENV') == 'test' and url.host in {'localhost', '127.0.0.1', '::1'}
+            and (url.database or '').endswith('_test')):
+        return {'method': 'local_test_operator'}
+    from sqlalchemy.engine import make_url
+    configured = os.getenv('DATABASE_URL')
+    try:
+        same_database = bool(configured and url.set(drivername='postgresql') == make_url(configured).set(drivername='postgresql'))
+    except Exception:
+        same_database = False
+    commit = os.getenv('RENDER_GIT_COMMIT', '')
+    if (not owner_access_confirmed or os.getenv('APP_ENV') != 'production'
+            or os.getenv('RENDER') != 'true' or os.getenv('RENDER_SERVICE_ID') != PRODUCTION_SERVICE_ID
+            or os.getenv('RENDER_SERVICE_NAME') != 'smithsons-logistics'
+            or os.getenv('IS_PULL_REQUEST') == 'true' or not same_database
+            or not re.fullmatch(r'[0-9a-f]{40}', commit)):
+        raise HTTPException(403, 'Sole-owner approval requires confirmed authorized access to the active production Render backend and its configured database.')
+    return {'method': 'authorized_render_shell', 'service_id': PRODUCTION_SERVICE_ID,
+            'service_name': 'smithsons-logistics', 'release_commit': commit}
+
+
+def prior_enrollment(db):
     from services.password_reset import RecoveryPhone
-    if not user or not user.is_active or user.role != 'admin' or not unique_phone(db, user):
-        raise HTTPException(400, 'One active administrator with an unambiguous registered mobile is required.')
+    # Retained proof or immutable audit history closes initial enrollment,
+    # including a previously revoked proof. Expired bootstrap approvals are
+    # rejected separately by the existing singleton row.
+    return bool(db.query(RecoveryPhone.user_id).first() or db.query(sec.Audit.id).filter(
+        sec.Audit.action.in_(['recovery_phone_enrolled', 'recovery_bootstrap_phone_verified'])).first())
+
+
+def approval_evidence(db, row):
+    event = db.query(sec.Audit).filter(sec.Audit.action == 'recovery_bootstrap_approved',
+        sec.Audit.record_type == 'user', sec.Audit.record_id == str(OWNER_USER_ID),
+        sec.Audit.created_at >= row.approved_at).order_by(sec.Audit.created_at.desc()).first()
+    details = event.details if event else {}
+    methods = {'authorized_render_shell'}
+    url = db.bind.url
+    if os.getenv('APP_ENV') == 'test' and url.host in {'localhost', '127.0.0.1', '::1'} and (url.database or '').endswith('_test'):
+        methods.add('local_test_operator')
+    if (details.get('bootstrap_kind') == 'sole_owner_initial'
+            and details.get('approved_at') == row.approved_at.isoformat()
+            and details.get('deployment_access', {}).get('method') in methods):
+        return details['deployment_access']
+    return None
+
+
+def approve(db, user, reference, *, owner_access_confirmed=False):
+    """Operator-only sole-owner authorization; no independent reviewer asserted."""
+    access = deployment_access(db, owner_access_confirmed)
+    if not owner_matches(user) or not unique_phone(db, user):
+        raise HTTPException(403, 'Sole-owner bootstrap is restricted to active administrator 1 and its existing registered owner phone.')
     if not reference or len(reference.strip()) < 8:
         raise HTTPException(400, 'A non-sensitive deployment-owner approval reference is required.')
     sec.lock(db, 'recovery-bootstrap-approval')
-    if db.get(BootstrapEnrollment, 1) or db.query(RecoveryPhone).filter(RecoveryPhone.revoked_at.is_(None)).first():
-        raise HTTPException(409, 'Initial enrollment has already been approved or recovery enrollment already exists.')
+    if db.get(BootstrapEnrollment, 1) or prior_enrollment(db):
+        raise HTTPException(409, 'Initial enrollment was already approved or recovery enrollment previously existed.')
     stamp = sec.now()
     db.add(BootstrapEnrollment(id=1, user_id=user.id, phone_digest=phone_digest(user),
         account_digest=sec.account_digest(user), approval_reference=reference.strip(),
         approved_at=stamp, approval_expires_at=stamp + timedelta(hours=48), attempts=0))
     sec.audit(db, None, 'recovery_bootstrap_approved', 'user', user.id,
-              {'method': 'deployment_owner_approval', 'approval_window_hours': 48})
+              {'bootstrap_kind': 'sole_owner_initial', 'approved_at': stamp.isoformat(),
+               'deployment_access': access, 'approval_window_hours': 48,
+               'verification_steps_completed': [access['method']],
+               'verification_steps_pending': ['recent_admin_authentication', 'registered_phone_sms_otp']})
 
 
 def pending_matches(db, row, user):
-    return bool(row and row.user_id == user.id and user.is_active and user.role == 'admin'
+    return bool(owner_matches(user) and row and row.user_id == OWNER_USER_ID
         and not row.revoked_at and not row.verified_at and row.approval_expires_at > sec.now()
         and hmac.compare_digest(row.phone_digest, phone_digest(user))
         and hmac.compare_digest(row.account_digest, sec.account_digest(user))
-        and unique_phone(db, user))
+        and unique_phone(db, user) and not prior_enrollment(db) and approval_evidence(db, row))
 
 
 def proof_eligible(db, user):
     row = db.get(BootstrapEnrollment, 1)
-    return bool(row and row.user_id == user.id and not row.revoked_at and row.verified_at
-        and row.eligible_after <= sec.now() and hmac.compare_digest(row.phone_digest, phone_digest(user)))
+    return bool(owner_matches(user) and row and row.user_id == OWNER_USER_ID and not row.revoked_at and row.verified_at
+        and row.eligible_after <= sec.now() and hmac.compare_digest(row.phone_digest, phone_digest(user))
+        and approval_evidence(db, row))
 
 
 def status(db, user):
     if not enabled():
         return {'available': False}
     row = db.get(BootstrapEnrollment, 1)
-    if not row or row.user_id != user.id or row.revoked_at:
+    if not owner_matches(user) or not row or row.user_id != OWNER_USER_ID or row.revoked_at or not approval_evidence(db, row):
         return {'available': False}
     if row.verified_at:
         return {'available': True, 'verified': True,
@@ -177,7 +243,10 @@ def verify(db, user, identity, browser, code):
     row.eligible_after = row.verified_at + timedelta(hours=24)
     row.code_digest = sec.digest('bootstrap-used:' + secrets.token_urlsafe(32))
     sec.audit(db, current.id, 'recovery_bootstrap_phone_verified', 'user', current.id,
-              {'method': 'deployment_owner_approval_and_sms', 'cooling_period_hours': 24})
+              {'bootstrap_kind': 'sole_owner_initial',
+               'verification_steps_completed': [approval_evidence(db, row)['method'], 'recent_admin_authentication', 'registered_phone_sms_otp'],
+               'verified_at': row.verified_at.isoformat(), 'eligible_after': row.eligible_after.isoformat(),
+               'cooling_period_hours': 24})
     db.commit()
     return {'message': 'Phone verified. Password recovery becomes available after the 24-hour cooling period.',
             'eligible_after': row.eligible_after.isoformat() + 'Z'}

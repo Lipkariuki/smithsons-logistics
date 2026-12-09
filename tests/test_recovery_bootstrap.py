@@ -207,6 +207,140 @@ class BootstrapTests(fixture.AdminSecurityTests):
         with self.Session() as db:before=db.execute(text('SELECT id,password_hash,phone,role,is_active FROM users ORDER BY id')).all()
         with patch.dict(os.environ,{'RECOVERY_BOOTSTRAP_MIGRATION_URL':raw}),patch.object(sys,'argv',['runner','--apply']),patch.object(runner.psycopg,'connect',side_effect=scoped):runner.main()
         with self.Session() as db:self.assertEqual(before,db.execute(text('SELECT id,password_hash,phone,role,is_active FROM users ORDER BY id')).all())
+    def production_markers(self):
+        return {'APP_ENV':'production','RENDER':'true','RENDER_SERVICE_ID':bootstrap.PRODUCTION_SERVICE_ID,
+                'RENDER_SERVICE_NAME':'smithsons-logistics','IS_PULL_REQUEST':'false','RENDER_GIT_COMMIT':'a'*40,
+                'DATABASE_URL':self.engine.url.render_as_string(hide_password=False)}
+    def test_owner_id_restriction_before_any_approval(self):
+        from fastapi import HTTPException
+        with self.Session() as db:
+            with self.assertRaises(HTTPException) as failure:bootstrap.approve(db,db.get(User,2),'Synthetic operator confirmation')
+            self.assertEqual(failure.exception.status_code,403)
+            self.assertEqual(db.query(bootstrap.BootstrapEnrollment).count(),0)
+        self.sms.assert_not_called()
+    def test_registered_owner_phone_must_match(self):
+        from fastapi import HTTPException
+        with self.Session() as db:
+            db.get(User,1).phone='0700000099';db.commit()
+            with self.assertRaises(HTTPException) as failure:bootstrap.approve(db,db.get(User,1),'Synthetic operator confirmation')
+            self.assertEqual(failure.exception.status_code,403)
+            self.assertEqual(db.query(bootstrap.BootstrapEnrollment).count(),0)
+    def test_normalized_owner_phone_formats(self):
+        for number in ['0722760992','254722760992','+254722760992']:
+            self.assertTrue(bootstrap.owner_matches(type('Owner',(),{'id':1,'role':'admin','is_active':True,'phone':number})()))
+    def test_revoked_independent_enrollment_blocks_initial_approval(self):
+        from fastapi import HTTPException
+        with self.Session() as db:
+            reset.enroll(db,db.get(User,1),db.get(User,2),'Synthetic past independent enrollment');db.commit()
+            db.get(reset.RecoveryPhone,1).revoked_at=sec.now();db.commit()
+            with self.assertRaises(HTTPException) as failure:bootstrap.approve(db,db.get(User,1),'Synthetic later owner approval')
+            self.assertEqual(failure.exception.status_code,409)
+    def test_completed_enrollment_audit_history_blocks_even_without_marker(self):
+        from fastapi import HTTPException
+        with self.Session() as db:
+            sec.audit(db,1,'recovery_phone_enrolled','user',1,{'synthetic':True});db.commit()
+            with self.assertRaises(HTTPException) as failure:bootstrap.approve(db,db.get(User,1),'Synthetic later owner approval')
+            self.assertEqual(failure.exception.status_code,409)
+    def test_expired_revoked_bootstrap_cannot_be_reapproved(self):
+        from fastapi import HTTPException
+        self.approve()
+        with self.Session() as db:
+            row=db.get(bootstrap.BootstrapEnrollment,1);row.approved_at-=timedelta(days=3);row.approval_expires_at-=timedelta(days=3);row.revoked_at=sec.now();db.commit()
+            with self.assertRaises(HTTPException) as failure:bootstrap.approve(db,db.get(User,1),'Synthetic later owner approval')
+            self.assertEqual(failure.exception.status_code,409)
+    def test_concurrent_owner_approvals_create_one_row_and_audit(self):
+        from fastapi import HTTPException
+        def attempt(_):
+            with self.Session() as db:
+                try:bootstrap.approve(db,db.get(User,1),'Synthetic concurrent owner approval');db.commit();return 201
+                except HTTPException as exc:db.rollback();return exc.status_code
+        with ThreadPoolExecutor(2) as pool:statuses=list(pool.map(attempt,range(2)))
+        self.assertEqual(sorted(statuses),[201,409])
+        with self.Session() as db:
+            self.assertEqual(db.query(bootstrap.BootstrapEnrollment).count(),1)
+            self.assertEqual(db.query(sec.Audit).filter(sec.Audit.action=='recovery_bootstrap_approved').count(),1)
+    def test_previous_generic_approval_cannot_claim_sole_owner_verification(self):
+        from fastapi import HTTPException
+        with self.Session() as db:
+            user=db.get(User,1);stamp=sec.now()
+            db.add(bootstrap.BootstrapEnrollment(id=1,user_id=1,phone_digest=bootstrap.phone_digest(user),account_digest=sec.account_digest(user),approval_reference='Synthetic legacy generic approval',approved_at=stamp,approval_expires_at=stamp+timedelta(hours=48),attempts=0))
+            sec.audit(db,None,'recovery_bootstrap_approved','user',1,{'method':'deployment_owner_approval'});db.commit()
+        self.assertEqual(self.client.get(self.base+'/status',headers=self.pilot_headers).json(),{'available':False})
+        self.assertEqual(self.client.post(self.base+'/request',headers=self.pilot_headers).status_code,403)
+        self.sms.assert_not_called()
+    def test_later_independent_enrollment_blocks_pending_bootstrap(self):
+        self.approve()
+        with self.Session() as db:
+            reset.enroll(db,db.get(User,2),db.get(User,1),'Synthetic completed other enrollment');db.commit()
+        self.assertEqual(self.client.post(self.base+'/request',headers=self.pilot_headers).status_code,403)
+        self.sms.assert_not_called()
+    def test_deployment_context_checks_explicit_owner_authorization_and_target(self):
+        from fastapi import HTTPException
+        with self.Session() as db,patch.dict(os.environ,self.production_markers()):
+            with self.assertRaises(HTTPException):bootstrap.deployment_access(db)
+            access=bootstrap.deployment_access(db,True)
+            self.assertEqual(access['method'],'authorized_render_shell')
+            for key,value in [('RENDER','false'),('RENDER_SERVICE_ID','srv-unused'),('RENDER_SERVICE_NAME','smithsons-logistics-1'),('IS_PULL_REQUEST','true'),('RENDER_GIT_COMMIT',''),('DATABASE_URL','postgresql://synthetic:synthetic@127.0.0.1:1/wrong_test')]:
+                with self.subTest(key=key),patch.dict(os.environ,{key:value}):
+                    with self.assertRaises(HTTPException):bootstrap.deployment_access(db,True)
+    def test_local_testing_provenance_never_authorizes_production(self):
+        self.approve()
+        with self.Session() as db,patch.dict(os.environ,self.production_markers()):
+            self.assertFalse(bootstrap.pending_matches(db,db.get(bootstrap.BootstrapEnrollment,1),db.get(User,1)))
+    def test_approval_audit_records_only_completed_deployment_control(self):
+        with self.Session() as db,patch.dict(os.environ,self.production_markers()):
+            bootstrap.approve(db,db.get(User,1),'Synthetic authorized Render owner operation',owner_access_confirmed=True);db.commit()
+            event=db.query(sec.Audit).filter(sec.Audit.action=='recovery_bootstrap_approved').one()
+            self.assertIsNone(event.actor_id);self.assertIsNotNone(event.created_at)
+            self.assertEqual(event.details['bootstrap_kind'],'sole_owner_initial')
+            self.assertEqual(event.details['verification_steps_completed'],['authorized_render_shell'])
+            self.assertEqual(event.details['verification_steps_pending'],['recent_admin_authentication','registered_phone_sms_otp'])
+            self.assertEqual(event.details['deployment_access']['service_id'],bootstrap.PRODUCTION_SERVICE_ID)
+            self.assertIsNone(db.get(bootstrap.BootstrapEnrollment,1).verified_at)
+            self.assertIsNone(db.get(bootstrap.BootstrapEnrollment,1).eligible_after)
+        self.sms.assert_not_called()
+    def test_verification_audit_records_actual_steps_and_cooling_timestamps(self):
+        self.verified()
+        with self.Session() as db:
+            row=db.get(bootstrap.BootstrapEnrollment,1)
+            event=db.query(sec.Audit).filter(sec.Audit.action=='recovery_bootstrap_phone_verified').one()
+            self.assertEqual(event.details['bootstrap_kind'],'sole_owner_initial')
+            self.assertEqual(event.details['verification_steps_completed'],['local_test_operator','recent_admin_authentication','registered_phone_sms_otp'])
+            self.assertEqual(event.details['verified_at'],row.verified_at.isoformat())
+            self.assertEqual(event.details['eligible_after'],row.eligible_after.isoformat())
+            self.assertEqual(row.eligible_after-row.verified_at,timedelta(hours=24))
+    def test_approval_and_verification_preserve_existing_users_sessions_and_business_data(self):
+        from models import Order,Trip,Vehicle,Expense,FuelExpense
+        with self.Session() as db:
+            before=db.execute(text('SELECT id,password_hash,phone,role,is_active,auth_revoked_before FROM users ORDER BY id')).all()
+            stamp=sec.now();db.add(sec.TrustedSession(id='synthetic-existing-trusted-session',user_id=1,credential_digest=sec.digest('synthetic-existing-credential'),account_digest=sec.account_digest(db.get(User,1)),created_at=stamp,verified_at=stamp,expires_at=stamp+timedelta(days=10)));db.commit()
+            counts=[db.query(t).count() for t in [Order,Trip,Vehicle,Expense,FuelExpense]]
+        self.verified()
+        with self.Session() as db:
+            self.assertEqual(before,db.execute(text('SELECT id,password_hash,phone,role,is_active,auth_revoked_before FROM users ORDER BY id')).all())
+            self.assertEqual(counts,[db.query(t).count() for t in [Order,Trip,Vehicle,Expense,FuelExpense]])
+            self.assertIsNone(db.get(sec.TrustedSession,'synthetic-existing-trusted-session').revoked_at)
+            self.assertEqual(db.query(sec.Audit).filter(sec.Audit.action=='authentication_revoked').count(),0)
+    def test_cli_rejects_other_user_before_database_access(self):
+        import sys
+        from scripts import approve_recovery_bootstrap as cli
+        with patch.dict(os.environ,{'RECOVERY_ENROLLMENT_URL':self.engine.url.render_as_string(hide_password=False)}),patch.object(sys,'argv',['cli','--apply','--user-id','2','--reference','Synthetic request']),patch.object(cli,'create_engine') as engine:
+            with self.assertRaises(SystemExit):cli.main()
+            engine.assert_not_called()
+    def test_cli_requires_production_access_before_approval(self):
+        import sys
+        from fastapi import HTTPException
+        from scripts import approve_recovery_bootstrap as cli
+        with patch.dict(os.environ,self.production_markers()),patch.dict(os.environ,{'RECOVERY_ENROLLMENT_URL':self.engine.url.render_as_string(hide_password=False)}),patch.object(sys,'argv',['cli','--apply','--user-id','1','--reference','Synthetic owner approval']),patch.object(cli,'create_engine',return_value=self.engine):
+            with self.assertRaises(HTTPException):cli.main()
+        with self.Session() as db:self.assertEqual(db.query(bootstrap.BootstrapEnrollment).count(),0)
+    def test_cli_confirmed_production_operation_records_only_authorization(self):
+        import sys
+        from scripts import approve_recovery_bootstrap as cli
+        with patch.dict(os.environ,self.production_markers()),patch.dict(os.environ,{'RECOVERY_ENROLLMENT_URL':self.engine.url.render_as_string(hide_password=False)}),patch.object(sys,'argv',['cli','--apply','--confirm-production-owner-access','--user-id','1','--reference','Synthetic owner approval']),patch.object(cli,'create_engine',return_value=self.engine):cli.main()
+        with self.Session() as db:
+            row=db.get(bootstrap.BootstrapEnrollment,1);self.assertEqual(row.user_id,1);self.assertIsNone(row.verified_at)
+        self.sms.assert_not_called()
     def test_secret_free_audit_and_no_login_enrollment(self):
         self.approve();data=self.request_code();code=self.code();self.assertEqual(self.verify_code(data).status_code,200)
         with self.Session() as db:
