@@ -102,7 +102,7 @@ def prior_enrollment(db):
     # including a previously revoked proof. Expired bootstrap approvals are
     # rejected separately by the existing singleton row.
     return bool(db.query(RecoveryPhone.user_id).first() or db.query(sec.Audit.id).filter(
-        sec.Audit.action.in_(['recovery_phone_enrolled', 'recovery_bootstrap_phone_verified'])).first())
+        sec.Audit.action.in_(['recovery_phone_enrolled', 'recovery_bootstrap_phone_verified', 'phone_verification_completed'])).first())
 
 
 def approval_evidence(db, row):

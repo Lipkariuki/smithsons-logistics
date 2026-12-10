@@ -105,3 +105,35 @@ Rollback: disable RECOVERY_BOOTSTRAP_ENABLED to stop new verification requests. 
 27 bootstrap checks cover operator approval and singleton scope, fresh authentication/roles/origin, separation from reset codes and login OTP, expiry/browser binding/five attempts, resend invalidation and shared quotas, provider failures, concurrent requests/verification, persisted cooling, phone/account-change revocation, mature-proof reset, strict database expiry/cooling constraints, runner prerequisites/application and preservation of existing accounts/independent-review rules. Existing password-reset regressions passed 26 checks, and administrator-security regressions passed 28 checks. All SMS was mocked in disposable local PostgreSQL schemas.
 
 Real Chromium against the local API passed four workflow scenarios: password-only login and card availability without auto-send; wrong/correct verification codes; persisted cooling with no repeated enrollment; unchanged password/login OTP behavior. Existing frontend unit checks passed 25 tests, and the production build passed with the existing bundle-size warning. No financial calculation source file was modified.
+
+## Admin managed phone verification
+
+Prepared locally on 10 December 2026. No production accounts, phone proofs, flags or SMS were changed. Deployment and live SMS remain subject to approval.
+
+Admins use the existing Users page to select an active existing user and choose Verify Phone or Resend Code. A recent administrator login is required. The phone comes only from the existing user record; the request cannot nominate a different number. The recipient signs into their own account and uses the verification prompt shown on authenticated admin, partner and driver pages. The admin receives status only, never the OTP or recipient browser credential. There is no direct mark-verified API.
+
+A recipient-only claim binds a temporary browser credential to the challenge. Codes are six digits, expire five minutes after creation, allow five attempts, and are consumed on success. Resends replace older codes and use the existing phone/account/IP/global SMS budgets and 60-second cooldown. The existing durable request protection also deduplicates repeated admin actions. Unknown, inactive, ambiguous and already-verified accounts are rejected without sending. An existing valid proof is never refreshed merely to restart cooling.
+
+Successful recipient verification writes the existing auth_recovery_phones record with the initiating admin as verified_by and a recipient-SMS reference. The immutable audit records the initiating admin, requested/sent timestamps, actual recipient completion, verification method and eligible-after timestamp. It does not claim an independent identity review. The recipient must be different from the initiating admin to preserve the existing database constraint; an unverified admin needs another existing admin to initiate. The sole-owner bootstrap remains the separate initial-owner path, and its completed phone proof is recognized without rewriting or restarting it.
+
+Admin statuses are Not Verified, SMS Sent, Verified, Cooling Period and Recovery Ready. Sending is shown while the provider request is pending. Cooling starts only on successful OTP submission and lasts 24 hours. Recovery Ready requires both elapsed cooling and PASSWORD_RESET_ENABLED=true; otherwise an eligible phone is shown as Verified with recovery disabled. Completed phone verification never activates login OTP or changes a password/session. Users who cannot currently authenticate cannot use this enrollment flow; already-locked-out unverified accounts still require an authorized separate recovery/onboarding process.
+
+### Reused storage and deployment control
+
+No migration is required. Purpose-prefixed phone challenges reuse auth_password_reset_challenges with separate HMAC domains; password-reset verification explicitly rejects these IDs. Completion consumes the phone challenge without issuing a reset grant or changing the reset challenge's verified/grant fields. New proofs reuse auth_recovery_phones, retaining its 24-hour and different-initiator constraints. Initiator metadata comes from the existing immutable audit records. Existing account-change triggers already invalidate pending challenges and revoke changed-phone proof.
+
+ADMIN_PHONE_VERIFICATION_ENABLED defaults false and is independent of login OTP, password-reset activation and the sole-owner bootstrap flag. Enabling it requires SECURITY_CONTROLS_ENABLED=true, the existing strong OTP_HMAC_KEY, existing migrations 009–011 and correct SMS/origin settings. Keep all flags unchanged during code deployment; activate this new feature only after explicit approval. No code creates Karis or any other production account; existing/future active accounts use the same workflow after ordinary account creation.
+
+After release approval, deploy the backend first and verify existing login, roles, reports and saved PDFs read-only. Deploy the frontend only after backend checks pass. Enabling the new flag sends no messages automatically; each admin send/resend is an explicit action. Any live SMS must be authorized. Keep PASSWORD_RESET_ENABLED and administrator login OTP flags unchanged. Roll back by disabling ADMIN_PHONE_VERIFICATION_ENABLED while retaining completed proofs/audit/history and the backend's existing token-revocation checks. No database rollback is needed.
+
+### Endpoints and changed files
+
+- GET /users/phone-verifications: admin-only bounded batch status, with no challenge credentials.
+- POST /users/{user_id}/phone-verification: admin-only initiation/resend to the registered phone.
+- GET /auth/phone-verification/status: the signed-in user's own status.
+- POST /auth/phone-verification/claim: recipient-only browser binding; sends no SMS.
+- POST /auth/phone-verification/verify: recipient-only OTP submission and cooling start.
+
+Backend: main.py; routers/phone_verification.py; services/phone_verification.py; services/admin_security.py; services/password_reset.py; services/recovery_bootstrap.py. Tests/support: tests/test_phone_verification.py and tests/serve_admin_security_fixture.py. Frontend: src/App.jsx; src/components/UserPhoneVerification.jsx; src/pages/admin/AdminUsersPage.jsx; tests/adminPhoneVerification.real.browser.test.mjs. This handoff is also updated. No financial, payslip, trip, fleet or SMS-sender implementation was changed.
+
+Focused local verification: 30 new workflow checks, 26 password-reset regressions, 44 sole-owner/bootstrap checks and 28 existing authentication/security checks passed (128 backend checks total). Five real-browser scenarios passed against the local API/disposable PostgreSQL using separate admin/recipient sessions, with SMS mocked. Existing frontend unit checks passed 25 tests and the production build passed with its existing bundle-size warning. Batch status avoids per-user query growth; expired/provider-failed requests cannot create proof, and expired/reset/login codes cannot cross verification purposes. No production request was used for these tests.

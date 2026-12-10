@@ -170,6 +170,8 @@ def deliver(challenge_id, code, number, session_factory):
 
 
 def locked_challenge(db, identity, browser):
+    if identity.startswith("pv"):
+        raise HTTPException(400, "Invalid or expired reset code. Request a new code.")
     from models import User
     candidate=db.get(ResetChallenge,identity)
     user=None

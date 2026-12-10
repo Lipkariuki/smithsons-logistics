@@ -10,8 +10,10 @@ os.environ['APP_ENV'] = 'test'
 os.environ['SECURITY_CONTROLS_ENABLED'] = 'true'
 reset_mode = os.getenv('PASSWORD_RESET_BROWSER_TEST') == 'true'
 bootstrap_mode = os.getenv('RECOVERY_BOOTSTRAP_BROWSER_TEST') == 'true'
+phone_mode = os.getenv('ADMIN_PHONE_VERIFICATION_BROWSER_TEST') == 'true'
+os.environ['ADMIN_PHONE_VERIFICATION_ENABLED'] = 'true' if phone_mode else 'false'
 os.environ['RECOVERY_BOOTSTRAP_ENABLED'] = 'true' if bootstrap_mode else 'false'
-os.environ['ADMIN_SMS_OTP_ENABLED'] = 'false' if reset_mode or bootstrap_mode else 'true'
+os.environ['ADMIN_SMS_OTP_ENABLED'] = 'false' if reset_mode or bootstrap_mode or phone_mode else 'true'
 os.environ['PASSWORD_RESET_ENABLED'] = 'true' if reset_mode else 'false'
 os.environ['ADMIN_SMS_OTP_PHONES'] = '0722760992'
 os.environ['OTP_HMAC_KEY'] = 'synthetic-browser-test-hmac-key-not-production'
@@ -20,7 +22,7 @@ import re
 import uuid
 from pathlib import Path
 from unittest.mock import patch
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
@@ -28,7 +30,7 @@ from sqlalchemy.orm import sessionmaker
 import uvicorn
 from database import Base, get_db
 from models import User
-from routers import auth, users, admin_sessions, security_audit, password_reset, recovery_bootstrap
+from routers import auth, users, admin_sessions, security_audit, password_reset, recovery_bootstrap, phone_verification
 from services.security_requests import SecurityWrites
 
 url = make_url(os.environ['SECURITY_TEST_URL'])
@@ -65,7 +67,17 @@ app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:8069'],allow_
 def connection():
     with Session() as db:yield db
 app.dependency_overrides[get_db]=connection
-for router in [auth.router,users.router,admin_sessions.router,security_audit.router,password_reset.router,recovery_bootstrap.router]:app.include_router(router)
+for router in [auth.router,users.router,admin_sessions.router,security_audit.router,password_reset.router,recovery_bootstrap.router,phone_verification.router]:app.include_router(router)
+@app.get('/users/manage')
+def unsupported_manage():
+    raise HTTPException(404, 'Not found')
+
+@app.get('/partner-dashboard/')
+def synthetic_partner_dashboard():
+    return {'ownerName':'Synthetic owner','netEarnings':0,'expensesTotal':0,'commissionTotal':0,
+        'monthRevenue':0,'pending':0,'totalRevenue':0,'tripsCompleted':0,'tripsOngoing':0,
+        'idleVehicles':0,'revenueTrend':[],'drivers':[]}
+
 # Test-only helper contains no OTP and cannot be enabled in main.py.
 messages=[]
 def mocked_sms(numbers,message):
@@ -80,7 +92,7 @@ def fake_code():return {'code':re.search(r'code: (\d{6})',messages[-1]).group(1)
 @app.get('/{path:path}')
 def empty_business_fixture(path:str):return []
 try:
-    with patch('routers.recovery_bootstrap.SessionLocal',Session),patch('routers.password_reset.SessionLocal',Session),patch('services.security_requests.SessionLocal',Session),patch('utils.sms.send_sms',side_effect=mocked_sms):
+    with patch('routers.phone_verification.SessionLocal',Session),patch('routers.recovery_bootstrap.SessionLocal',Session),patch('routers.password_reset.SessionLocal',Session),patch('services.security_requests.SessionLocal',Session),patch('utils.sms.send_sms',side_effect=mocked_sms):
         uvicorn.run(app,host='127.0.0.1',port=8073,log_level='warning')
 finally:
     engine.dispose()
